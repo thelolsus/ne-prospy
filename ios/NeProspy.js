@@ -9,8 +9,10 @@
  * Автор: Спиридонов Захар · Telegram @rx8_n
  */
 
-const VERSION = "1.0"
+const VERSION = "1.1"
 const REPO_RAW = "https://raw.githubusercontent.com/thelolsus/ne-prospy/main/ios/NeProspy.js"
+// Ключ Google Gemini для «Свій розклад з фото». Порожній — скрипт попросить свій ключ (aistudio.google.com/apikey).
+const GEMINI_KEY = ""
 
 // ===CORE START (чиста логіка, без Scriptable — тестується окремо)
 const Core = (() => {
@@ -329,7 +331,66 @@ const Core = (() => {
     return [-Math.sin(Math.PI * f), f]
   }
 
+  // ---- свій розклад з фото: відповідь ШІ → пари й дзвінки
+  const DEFAULT_BELLS = [[510, 590], [605, 685], [700, 780], [795, 875], [890, 970], [985, 1065], [1080, 1160]]
+  const L = "а-яіїєґёa-z'’ʼ"
+  const WEEK1 = new RegExp(`(?:^|[^${L}0-9])(?:чис[${L}]*|числ[${L}]*|непарн[${L}]*|верхн[${L}]*|(?:1|i)\\s*-?\\s*(?:й|ий)?\\s*тиж[${L}]*)\\.?`)
+  const WEEK2 = new RegExp(`(?:^|[^${L}0-9])(?:знам[${L}]*|парн[${L}]*|нижн[${L}]*|(?:2|ii)\\s*-?\\s*(?:й|ий|гий)?\\s*тиж[${L}]*)\\.?`)
+  const TEACHER = /^[А-ЯІЇЄҐA-Z][а-яіїєґ'’ʼa-z]+(?:-[А-ЯІЇЄҐA-Z][а-яіїєґ'’ʼa-z]+)?\s+[А-ЯІЇЄҐA-Z]\.\s*[А-ЯІЇЄҐA-Z]\.?$/
+  const markWeek = s => { const x = String(s || "").toLowerCase(); return WEEK1.test(x) ? 1 : WEEK2.test(x) ? 2 : 0 }
+  const stripWeek = s => String(s || "").replace(new RegExp(WEEK1.source, "gi"), " ").replace(new RegExp(WEEK2.source, "gi"), " ").replace(/\s+/g, " ").replace(/[\s,;.(]+$/, "").trim()
+  const hm = s => { const m = String(s || "").match(/^\s*(\d{1,2})\s*[:.]\s*(\d{2})\s*$/); if (!m) return null; const h = +m[1], mm = +m[2]; return h < 24 && mm < 60 ? h * 60 + mm : null }
+  const kindOf = k => { k = String(k || "").trim().toLowerCase(); return k.startsWith("лек") ? "Лекція" : k.startsWith("пр") ? "Практика" : k.startsWith("лаб") ? "Лабораторна" : k.startsWith("сем") ? "Семінар" : k.startsWith("конс") ? "Консультація" : "" }
+  const letters = s => /[A-Za-zА-Яа-яІіЇїЄєҐґ]/.test(s)
+
+  /** {lessons, bells:{номер:[початок,кінець]}} з JSON, який повернув ШІ. Тиждень: 0 — щотижня, 1 — чисельник, 2 — знаменник. */
+  function fromAi(o, bellsOnly) {
+    const bells = {}
+    for (const b of (o && o.bells) || []) {
+      const s = hm(b.start), e = hm(b.end), n = +b.num
+      if (n >= 1 && n <= 12 && s != null && e != null && e > s) bells[n] = [s, e]
+    }
+    const lessons = []
+    if (!bellsOnly) for (const x of (o && o.lessons) || []) {
+      const day = +x.day, num = +x.num
+      if (!(day >= 1 && day <= 7) || !(num >= 1 && num <= 12)) continue
+      const s = hm(x.start), e = hm(x.end)
+      if (s != null && e != null && e > s && !bells[num]) bells[num] = [s, e]
+      let room = String(x.room || "").trim().replace(/^ауд\.?\s*/i, "")
+      let week = markWeek(x.week)
+      if (room && markWeek(room)) { week = week || markWeek(room); room = "" } // ШІ інколи кладе позначку тижня в аудиторію
+      let subject = String(x.subject || "").replace(/\s+/g, " ").trim()
+      if (!week && markWeek(subject)) week = markWeek(subject)
+      subject = stripWeek(subject)
+      const teacher = TEACHER.test(String(x.teacher || "").trim()) ? String(x.teacher).trim() : ""
+      const kind = kindOf(x.kind)
+      // «Фізика / Хімія» — чисельник / знаменник
+      const parts = subject.split(/\s*(?:\/|\|)\s*/).filter(letters)
+      const list = parts.length === 2 && !week ? [[parts[0], 1], [parts[1], 2]] : [[subject, week]]
+      for (const [sub, w] of list) {
+        if (!letters(sub)) continue
+        lessons.push({ day, num, week: w, subject: sub.charAt(0).toUpperCase() + sub.slice(1), room, teacher, kind })
+      }
+    }
+    lessons.sort((a, b) => a.day - b.day || a.num - b.num || a.week - b.week)
+    return { lessons, bells }
+  }
+
+  /** Знайдені дзвінки поверх наявних: заміна за номером, список дорощується. */
+  function mergeBells(old, found) {
+    const keys = Object.keys(found).map(Number)
+    if (!keys.length) return old
+    const n = Math.max(old.length, ...keys)
+    const out = []
+    for (let i = 1; i <= n; i++) {
+      const p = out[i - 2]
+      out.push(found[i] || old[i - 1] || (p ? [p[1] + 15, p[1] + 15 + (p[1] - p[0])] : DEFAULT_BELLS[0]))
+    }
+    return out
+  }
+
   return {
+    DEFAULT_BELLS, fromAi, mergeBells,
     URL, rows, cells, parse, lessonsFor, hasSubgroups, timetable, parity, slotsOn, status, nextBoundary,
     alarmFor, nextAlarm, dayText, sunDay, sunPhase, autoWeek,
     epochDay, fromEpoch, dow, addDays, at, fmt, fmtD, mondayEpoch,
@@ -388,7 +449,7 @@ async function main() {
 
   /** Підтягує свіжий розклад. Повертає true, якщо щось змінилось. */
   async function sync(notify) {
-    if (!cfg.group) return false
+    if (!cfg.group || cfg.source === "photo") return false // свій розклад з фото з сайту не оновлюється
     try {
       const res = Core.parse(await download())
       if (!res.groups.includes(cfg.group)) throw new Error(`Групи ${cfg.group} більше немає в таблиці`)
@@ -435,6 +496,193 @@ async function main() {
       cfg.geoAt = Date.now()
       saveCfg()
     } catch (e) { /* без місця — небо за Києвом */ }
+  }
+
+  // ---------------- розклад з фото: читає ШІ (Google Gemini)
+  const KEY_NAME = "neprospy.gemini"
+  const aiKey = () => GEMINI_KEY || (Keychain.contains(KEY_NAME) ? Keychain.get(KEY_NAME) : "")
+  // Flash з коротким обдумуванням — точно й за кілька секунд; далі запасні, якщо модель перевантажена чи ліміт вичерпано
+  const AI_MODELS = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+  const AI_PROMPT = [
+    "На фото — розклад занять (пар) студента. Випиши лише пари й дзвінки, більше нічого: без заголовків, дат, груп, підписів, приміток.",
+    "Для кожної пари:",
+    "- day: день тижня 1..7 (1 = понеділок);",
+    "- num: номер пари (якщо номера немає — порядковий у цьому дні; якщо є час — за дзвінками);",
+    "- subject: назва предмета як на фото, без виду заняття, аудиторії та викладача;",
+    "- room: аудиторія як на фото («301», «118а», «спортзал»), або порожньо;",
+    "- teacher: викладач у вигляді «Прізвище І.Б.» (з ініціалами), або порожньо;",
+    "- kind: вид заняття, якщо вказаний («лекція», «практика», «лабораторна», «семінар», «консультація»), або порожньо;",
+    "- week: позначка тижня точно як на фото («чис.», «знам.», «1 тиж.», «2 тиж.», «непарний», «парний»…), або порожньо, якщо її немає. Не вгадуй тиждень: лише переписуй позначку.",
+    "- start, end: час пари ГГ:ХХ, якщо видно поруч з парою.",
+    "Якщо в одній клітинці дві пари через «/» (різні тижні) — запиши одним записом як на фото: subject «Фізика / Хімія».",
+    "Якщо дві пари в одній клітинці одна над одною під рискою — так само один запис «верхня / нижня».",
+    "bells: окремий розклад дзвінків, якщо він є на фото (номер, початок, кінець).",
+    "Порожні клітинки та «—» пропускай. Нічого не вигадуй: чого не видно — того немає. Назви пиши мовою фото.",
+  ].join("\n")
+  const AI_PROMPT_BELLS = "На фото — розклад дзвінків навчального закладу. Випиши лише дзвінки: номер пари, початок і кінець (ГГ:ХХ, 24 години). Перерви не пиши. Пари (предмети) не пиши. Нічого не вигадуй. Поверни lessons порожнім."
+  const AI_SCHEMA = (() => {
+    const s = { type: "STRING" }, i = { type: "INTEGER" }
+    return {
+      type: "OBJECT", required: ["lessons", "bells"], properties: {
+        lessons: { type: "ARRAY", items: { type: "OBJECT", required: ["day", "num", "subject"], properties: { day: i, num: i, subject: s, room: s, teacher: s, kind: s, week: s, start: s, end: s } } },
+        bells: { type: "ARRAY", items: { type: "OBJECT", required: ["num", "start", "end"], properties: { num: i, start: s, end: s } } },
+      },
+    }
+  })()
+
+  /** Фото → не більше 2000 px по більшій стороні, JPEG у base64. */
+  function photoData(img) {
+    const max = 2000, k = Math.min(1, max / Math.max(img.size.width, img.size.height))
+    let out = img
+    if (k < 1) {
+      const ctx = new DrawContext()
+      ctx.size = new Size(Math.round(img.size.width * k), Math.round(img.size.height * k))
+      ctx.respectScreenScale = false
+      ctx.drawImageInRect(img, new Rect(0, 0, ctx.size.width, ctx.size.height))
+      out = ctx.getImage()
+    }
+    return Data.fromJPEG(out).toBase64String()
+  }
+
+  async function aiRead(img, bellsOnly) {
+    const body = JSON.stringify({
+      contents: [{ parts: [{ inline_data: { mime_type: "image/jpeg", data: photoData(img) } }, { text: bellsOnly ? AI_PROMPT_BELLS : AI_PROMPT }] }],
+      generationConfig: { temperature: 0, responseMimeType: "application/json", responseSchema: AI_SCHEMA, thinkingConfig: { thinkingLevel: "low" } },
+    })
+    let last = "ШІ недоступний", quota = false
+    for (const m of AI_MODELS) {
+      try {
+        const r = new Request(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`)
+        r.method = "POST"
+        r.timeoutInterval = 30
+        r.headers = { "Content-Type": "application/json; charset=utf-8", "x-goog-api-key": aiKey() }
+        r.body = body
+        const s = await r.loadString()
+        const code = r.response ? r.response.statusCode : 0
+        if (code === 429) { quota = true; continue }
+        if (code === 400 && /API key|API_KEY/i.test(s)) throw new Error("Ключ ШІ не підходить")
+        if (code < 200 || code >= 300) { last = `ШІ: HTTP ${code}`; continue }
+        const parts = (((JSON.parse(s).candidates || [])[0] || {}).content || {}).parts || []
+        const txt = parts.map(p => p.text || "").join("").trim().replace(/^```json/, "").replace(/```$/, "")
+        return Core.fromAi(JSON.parse(txt), bellsOnly)
+      } catch (e) {
+        if (String(e.message).startsWith("Ключ")) throw e
+        last = String(e.message || e)
+      }
+    }
+    throw new Error(quota ? "Ліміт ШІ на сьогодні вичерпано — спробуй завтра" : last)
+  }
+
+  /** Попросити свій ключ, якщо вбудованого немає. */
+  async function ensureKey() {
+    if (aiKey()) return true
+    const a = new Alert()
+    a.title = "Ключ для ШІ"
+    a.message = "Фото розкладу читає Google Gemini. Потрібен безкоштовний ключ: aistudio.google.com/apikey → «Create API key». Скопіюй і встав сюди."
+    a.addSecureTextField("Ключ", "")
+    a.addAction("Зберегти")
+    a.addAction("Відкрити сайт")
+    a.addCancelAction("Скасувати")
+    const i = await a.presentAlert()
+    if (i === 1) { Safari.open("https://aistudio.google.com/apikey"); return false }
+    const k = i === 0 ? a.textFieldValue(0).trim() : ""
+    if (!k) return false
+    Keychain.set(KEY_NAME, k)
+    return true
+  }
+
+  /** Що зрозумів ШІ — показати перед збереженням. true — зберегти. */
+  async function previewImport(res, bellsOnly) {
+    let ok = false
+    const t = new UITable()
+    t.showSeparators = false
+    const r0 = new UITableRow(); r0.height = 80; r0.backgroundColor = col(C.BG)
+    const days = new Set(res.lessons.map(l => l.day)).size, nb = Object.keys(res.bells).length
+    const h = r0.addText(bellsOnly ? "Дзвінки з фото" : "Розклад з фото", bellsOnly ? `✓ Зрозумів дзвінків: ${nb}` : `✓ Зрозумів: ${res.lessons.length} пар у ${days} днях, дзвінків: ${nb}`)
+    h.titleFont = Font.boldSystemFont(22); h.titleColor = col(C.TEXT); h.subtitleColor = col(C.GREEN)
+    t.addRow(r0)
+    let day = 0
+    for (const l of res.lessons) {
+      if (l.day !== day) {
+        day = l.day
+        const c = new UITableRow(); c.height = 38; c.backgroundColor = col(C.BG)
+        const ct = c.addText(DAYS_FULL[day - 1].toUpperCase()); ct.titleFont = Font.boldSystemFont(12); ct.titleColor = col(C.MUTED)
+        t.addRow(c)
+      }
+      const r = new UITableRow(); r.height = 60; r.backgroundColor = col(C.CARD)
+      const sub = [l.room && `ауд. ${l.room}`, l.kind, l.teacher, l.week ? `лише ${l.week}-й тиждень` : ""].filter(x => x).join(" · ")
+      const x = r.addText(`${l.num}  ${l.subject}`, sub)
+      x.titleFont = Font.semiboldSystemFont(16); x.titleColor = col(C.TEXT); x.subtitleColor = col(C.MUTED)
+      t.addRow(r)
+    }
+    const keys = Object.keys(res.bells).map(Number).sort((a, b) => a - b)
+    if (keys.length) {
+      const c = new UITableRow(); c.height = 38; c.backgroundColor = col(C.BG)
+      const ct = c.addText("ДЗВІНКИ"); ct.titleFont = Font.boldSystemFont(12); ct.titleColor = col(C.MUTED)
+      t.addRow(c)
+      for (const n of keys) {
+        const r = new UITableRow(); r.height = 44; r.backgroundColor = col(C.CARD)
+        const x = r.addText(`${n} пара   ${Core.fmt(res.bells[n][0])}–${Core.fmt(res.bells[n][1])}`); x.titleColor = col(C.TEXT)
+        t.addRow(r)
+      }
+    }
+    const note = new UITableRow(); note.height = 60; note.backgroundColor = col(C.BG)
+    const nt = note.addText("Щось не так — скасуй і сфотографуй рівніше, при доброму світлі.")
+    nt.titleFont = Font.systemFont(13); nt.titleColor = col(C.HINT)
+    t.addRow(note)
+    // рядки-кнопки: натискання закриває таблицю (кнопка всередині рядка цього не робить)
+    const yes = new UITableRow(); yes.height = 58; yes.backgroundColor = col(C.ACCENT)
+    const yt = yes.addText("✓ Зберегти"); yt.titleFont = Font.boldSystemFont(18); yt.titleColor = col("#1A1206"); yt.centerAligned()
+    yes.dismissOnSelect = true; yes.onSelect = () => { ok = true }
+    t.addRow(yes)
+    const no = new UITableRow(); no.height = 52; no.backgroundColor = col(C.BG)
+    const nx = no.addText("Скасувати"); nx.titleColor = col(C.MUTED); nx.centerAligned()
+    no.dismissOnSelect = true; no.onSelect = () => { ok = false }
+    t.addRow(no)
+    await t.present(false)
+    return ok
+  }
+
+  /** Свій розклад (або лише дзвінки) з фото. true — розклад змінився. */
+  async function photoImport(bellsOnly) {
+    if (!bellsOnly && cfg.group && cfg.source !== "photo") {
+      const i = await sheet("Свій розклад з фото", `Замість розкладу ${cfg.group} з сайту коледжу буде твій — з фото. Сам він більше не оновлюватиметься.`, ["Продовжити"])
+      if (i !== 0) return false
+    }
+    if (!(await ensureKey())) return false
+    const i = await sheet(bellsOnly ? "Дзвінки з фото" : "Розклад з фото", "Фото прочитає ШІ (надсилається в Google Gemini). Знімай рівно, щоб текст був чіткий.", ["🖼 Вибрати фото", "📸 Сфотографувати"])
+    if (i < 0) return false
+    let img
+    try { img = i === 0 ? await Photos.fromLibrary() : await Photos.fromCamera() } catch (e) { return false }
+    if (!img) return false
+    let res
+    try { res = await aiRead(img, bellsOnly) } catch (e) {
+      if (String(e.message).startsWith("Ключ") && !GEMINI_KEY) Keychain.remove(KEY_NAME)
+      await info("Не вдалося прочитати", `${e.message || e}\nПеревір інтернет і спробуй ще раз.`)
+      return false
+    }
+    if (bellsOnly ? !Object.keys(res.bells).length : !res.lessons.length) {
+      await info("Нічого не знайшов", bellsOnly ? "На фото не видно дзвінків. Спробуй чіткіше фото." : "На фото не видно пар. Спробуй чіткіше фото — увесь розклад у кадрі, рівно, при доброму світлі.")
+      return false
+    }
+    if (!(await previewImport(res, bellsOnly))) return false
+    if (bellsOnly) {
+      tt.bells = Core.mergeBells(tt.bells, res.bells)
+    } else {
+      const monday = Core.mondayEpoch(new Date())
+      let week = 1
+      if (res.lessons.some(l => l.week)) {
+        const w = await sheet("Який зараз тиждень?", "У розкладі є пари лише чисельника чи знаменника.", ["1-й (чисельник)", "2-й (знаменник)"])
+        if (w < 0) return false
+        week = w + 1
+      }
+      const base = tt && cfg.source === "photo" ? tt.bells : Core.DEFAULT_BELLS
+      tt = { group: "Мій розклад", sub: 0, online: false, lessons: res.lessons, bells: Core.mergeBells(base, res.bells), anchor: week === 1 ? monday : monday - 7 }
+      cfg.group = "Мій розклад"; cfg.sub = 0; cfg.source = "photo"; saveCfg()
+    }
+    writeJson("timetable.json", tt)
+    meta = { synced: Date.now(), error: "" }; writeJson("meta.json", meta)
+    return true
   }
 
   // ---------------- сповіщення: перед парою і «ти вже на ногах?»
@@ -825,7 +1073,7 @@ async function main() {
       if (i < 0) return false
       sub = i === 2 ? 0 : i + 1
     }
-    cfg.group = chosen; cfg.sub = sub; saveCfg()
+    cfg.group = chosen; cfg.sub = sub; cfg.source = "college"; saveCfg()
     tt = Core.timetable(res, chosen, sub)
     writeJson("timetable.json", tt)
     meta = { synced: Date.now(), error: "" }; writeJson("meta.json", meta)
@@ -871,8 +1119,9 @@ async function main() {
   async function app() {
     await updateGeo()
     if (!cfg.group) {
-      await info("⏰ НеПроспи", "Розклад пар КФКМГ на віджеті, нагадування перед парою й будильник через Команди.\n\nСпершу обери свою групу.")
-      if (!(await pickGroup())) return
+      const i = await sheet("⏰ НеПроспи", "Розклад пар на віджеті, нагадування перед парою й будильник через Команди.\n\nЗвідки взяти розклад?", ["🎓 Моя група в КФКМГ", "📷 Свій розклад з фото"])
+      if (i < 0) return
+      if (!(i === 0 ? await pickGroup() : await photoImport(false))) return
     } else if (stale()) await sync(true)
     await checkUpdate(false)
 
@@ -954,16 +1203,23 @@ async function main() {
         table.addRow(row(6))
       }
       const upd = row(44)
-      const ago = meta.synced ? Math.round((Date.now() - meta.synced) / 60000) : null
-      const ut = upd.addText(meta.error ? `⚠ ${meta.error}` : ago == null ? "" : ago < 1 ? "Оновлено щойно" : ago < 60 ? `Оновлено ${ago} хв тому` : `Оновлено ${Math.round(ago / 60)} год тому`)
-      ut.titleFont = Font.systemFont(13); ut.titleColor = col(meta.error ? C.RED : C.HINT); ut.widthWeight = 70
-      const ub = upd.addButton("↻ Оновити"); ub.rightAligned(); ub.widthWeight = 30
-      ub.onTap = async () => { await sync(true); await scheduleNotifications(); render() }
+      if (cfg.source === "photo") {
+        const ut = upd.addText("📷 Свій розклад з фото — оновлюй новим фото")
+        ut.titleFont = Font.systemFont(13); ut.titleColor = col(C.HINT)
+      } else {
+        const ago = meta.synced ? Math.round((Date.now() - meta.synced) / 60000) : null
+        const ut = upd.addText(meta.error ? `⚠ ${meta.error}` : ago == null ? "" : ago < 1 ? "Оновлено щойно" : ago < 60 ? `Оновлено ${ago} хв тому` : `Оновлено ${Math.round(ago / 60)} год тому`)
+        ut.titleFont = Font.systemFont(13); ut.titleColor = col(meta.error ? C.RED : C.HINT); ut.widthWeight = 70
+        const ub = upd.addButton("↻ Оновити"); ub.rightAligned(); ub.widthWeight = 30
+        ub.onTap = async () => { await sync(true); await scheduleNotifications(); render() }
+      }
       table.addRow(upd)
 
       // налаштування
       caption("Налаштування")
-      setting("🎓 Група", `${cfg.group}${cfg.sub ? ` · ${cfg.sub}` : ""}`, async () => { if (await pickGroup()) { shownDay = null; await scheduleNotifications() } })
+      setting("🎓 Група КФКМГ", cfg.source === "photo" ? "не обрано" : `${cfg.group}${cfg.sub ? ` · ${cfg.sub}` : ""}`, async () => { if (await pickGroup()) { shownDay = null; await scheduleNotifications() } })
+      setting("📷 Свій розклад з фото", cfg.source === "photo" ? "✓" : "", async () => { if (await photoImport(false)) { shownDay = null; await scheduleNotifications() } })
+      if (cfg.source === "photo") setting("🔔 Дзвінки з фото", "", async () => { if (await photoImport(true)) await scheduleNotifications() })
       setting("⏰ Будильник перед парою", cfg.alarm ? `за ${cfg.lead} хв` : "вимкнено", async () => {
         const opts = [45, 60, 75, 90, 105, 120]
         const i = await sheet("За скільки до першої пари будити?", null, [...opts.map(x => `${x} хв${x === cfg.lead ? "  ✓" : ""}`), cfg.alarm ? "Вимкнути будильник" : "Увімкнути будильник"])
