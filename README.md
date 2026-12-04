@@ -6,8 +6,6 @@
 
 **[⬇ Завантажити NeProspy.apk](https://github.com/thelolsus/ne-prospy/releases/latest/download/NeProspy.apk)** (Android 8+)
 
-📱 **iPhone:** [версія через Scriptable](ios/README.md): віджети, нагадування й будильник через Команди.
-
 👤 Зробив **Спиридонов Захар**.
 
 🐞 **Знайшли баг або є ідея?** Пишіть у Telegram: [@rx8_n](https://t.me/rx8_n). Бажано зі скриншотом, моделлю телефона та версією застосунку (вона внизу головного екрана).
